@@ -181,7 +181,13 @@ is limited to about 100 bytes.
 
 Profiles set up by an earlier version relayed the shell on a loopback TCP port.
 `connect`, `update` and `setup` rewrite their `authorized_keys` entry to the
-socket relay.
+socket relay. Because OpenSSH keeps the original forced command for an
+already-connected session, a Recovery Mac that was already waiting on the old
+TCP port will not switch over on its own: `connect`, `update`, and `start`
+detect a live legacy TCP listener and stop with restart instructions. Stop the
+old TCP listener on the controller (or restart `sh /Volumes/Data/recovery-ssh`
+in Recovery Terminal) so the Recovery launcher reconnects through the new
+private socket relay, then retry `connect` or `update`.
 
 ## Security model
 

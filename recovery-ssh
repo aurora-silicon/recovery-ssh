@@ -721,8 +721,54 @@ print_recovery_command()
 tcp_listener_is_active()
 {
     port=$1
+    [ -n "$LSOF_BIN" ] && [ -x "$LSOF_BIN" ] || return 1
     "$LSOF_BIN" -nP -a -iTCP:"$port" -sTCP:LISTEN 2>/dev/null |
         awk 'NR > 1 {found=1} END {exit !found}'
+}
+
+legacy_listen_port()
+{
+    case "$LISTEN_PORT" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ "$LISTEN_PORT" -ge 1 ] && [ "$LISTEN_PORT" -le 65535 ]; then
+                echo "$LISTEN_PORT"
+                return 0
+            fi
+            ;;
+    esac
+
+    [ -r "$AUTHORIZED_KEYS" ] || return 1
+    awk -v marker="$MARKER" -v legacy="$LEGACY_MARKER" -v profile="$PROFILE_NAME" '
+        ($NF == marker || (profile == "default" && $NF == legacy)) {
+            if (match($0, /127\.0\.0\.1[[:space:]]+[0-9]+/)) {
+                s = substr($0, RSTART, RLENGTH)
+                sub(/^127\.0\.0\.1[[:space:]]+/, "", s)
+                print s
+                exit
+            }
+        }
+    ' "$AUTHORIZED_KEYS"
+}
+
+legacy_relay_is_active()
+{
+    legacy_port=${1:-$(legacy_listen_port || true)}
+    case "$legacy_port" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$legacy_port" -ge 1 ] && [ "$legacy_port" -le 65535 ] || return 1
+    [ -n "$LSOF_BIN" ] && [ -x "$LSOF_BIN" ] || return 1
+    "$LSOF_BIN" -nP -a -iTCP@127.0.0.1:"$legacy_port" -sTCP:LISTEN 2>/dev/null |
+        awk 'NR > 1 {found=1} END {exit !found}'
+}
+
+require_no_legacy_relay()
+{
+    legacy_port=${1:-$(legacy_listen_port || true)}
+    if ! listener_is_active && legacy_relay_is_active "$legacy_port"; then
+        die "profile '$PROFILE_NAME' still has a legacy TCP relay waiting on 127.0.0.1:$legacy_port; authorized_keys now uses the private socket relay, but OpenSSH keeps the old forced command for an already-connected session. Stop the old TCP listener on this controller (lsof -nP -a -iTCP:$legacy_port -sTCP:LISTEN) or restart 'sh /Volumes/Data/recovery-ssh' in Recovery Terminal so it reconnects on the socket relay, then retry."
+    fi
 }
 
 # A relay is waiting when its socket exists and the process that made it runs.
@@ -772,6 +818,11 @@ run_start()
 {
     listener_is_active &&
         die "a Recovery shell for '$PROFILE_NAME' is already waiting; use connect"
+    legacy_port=$(legacy_listen_port || true)
+    if [ -r "$CONFIG" ] && legacy_relay_is_active "$legacy_port"; then
+        install_authorized_key
+        require_no_legacy_relay "$legacy_port"
+    fi
 
     setup_controller
     start_http_server
@@ -807,7 +858,9 @@ run_connect()
 {
     [ -r "$CONFIG" ] || die "computer profile '$PROFILE_NAME' is not configured"
     # A profile set up by an older version still relays on a TCP port.
+    legacy_port=$(legacy_listen_port || true)
     install_authorized_key
+    require_no_legacy_relay "$legacy_port"
     trap 'exit 130' INT
     trap 'exit 143' HUP TERM
 
@@ -828,7 +881,9 @@ run_connect()
 run_update()
 {
     [ -r "$CONFIG" ] || die "computer profile '$PROFILE_NAME' is not configured"
+    legacy_port=$(legacy_listen_port || true)
     install_authorized_key
+    require_no_legacy_relay "$legacy_port"
     listener_is_active ||
         die "run the persistent Recovery launcher first: sh /Volumes/Data/recovery-ssh"
 
@@ -905,6 +960,8 @@ run_status()
     fi
     if listener_is_active; then
         echo "Recovery shell:    waiting"
+    elif legacy_port=$(legacy_listen_port || true) && legacy_relay_is_active "$legacy_port"; then
+        echo "Recovery shell:    waiting (legacy TCP relay on 127.0.0.1:$legacy_port; restart relay to switch to socket)"
     else
         echo "Recovery shell:    disconnected"
     fi
@@ -918,6 +975,7 @@ print_profile_row()
     TRANSPORT=lan
     USB_INTERFACE=
     CONTROLLER_HOST='?'
+    LISTEN_PORT=
     HTTP_PORT='?'
     # Generated, validated local configuration.
     # shellcheck disable=SC1090
@@ -926,6 +984,8 @@ print_profile_row()
     connection=offline
     if relay_is_waiting "$(dirname "$row_config")"; then
         connection=waiting
+    elif legacy_relay_is_active "$LISTEN_PORT"; then
+        connection=legacy-tcp
     fi
     transport_label=$TRANSPORT
     if [ -n "$USB_INTERFACE" ]; then

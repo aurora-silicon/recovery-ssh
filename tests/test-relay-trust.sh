@@ -12,10 +12,11 @@ TEMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/rs-trust.XXXXXX")
 RELAY_RUN_PID=
 CONNECT_PID=
 HTTP_PID=
+LEGACY_PID=
 
 cleanup()
 {
-    for pid in $CONNECT_PID $RELAY_RUN_PID $HTTP_PID; do
+    for pid in $CONNECT_PID $RELAY_RUN_PID $HTTP_PID $LEGACY_PID; do
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
@@ -202,5 +203,89 @@ curl -fsS -o /dev/null "http://127.0.0.1:24601/$TOKEN" ||
 status=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:24601/r")
 [ "$status" = 404 ] || fail "serve answers /r with $status"
 stop_serving
+
+echo "Checking an already-waiting legacy TCP relay is detected with restart instructions..."
+LEGACY_PORT=24609
+LEGACY_STATE="$STATE_BASE/computers/legacy"
+mkdir -p "$LEGACY_STATE"
+chmod 700 "$LEGACY_STATE"
+ssh-keygen -q -t ed25519 -N '' -C "recovery-ssh-controller:legacy" -f "$LEGACY_STATE/id_ed25519"
+LEGACY_PUB=$(awk '{print $1 " " $2; exit}' "$LEGACY_STATE/id_ed25519.pub")
+cat > "$LEGACY_STATE/config" <<EOF
+TRANSPORT='lan'
+USB_INTERFACE=''
+LAN_HOST='127.0.0.1'
+USB_HOST=''
+CONTROLLER_HOST='127.0.0.1'
+CONTROLLER_USER='$(id -un)'
+LISTEN_PORT='$LEGACY_PORT'
+HTTP_PORT='24602'
+TOKEN='legacytesttoken'
+EOF
+printf 'restrict,command="%s -l 127.0.0.1 %s" %s recovery-ssh-controller:legacy\n' \
+    "$NC" "$LEGACY_PORT" "$LEGACY_PUB" >> "$TEMP_ROOT/authorized_keys"
+python3 - "$LEGACY_PORT" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(1)
+time.sleep(30)
+PY
+LEGACY_PID=$!
+for _ in 1 2 3 4 5; do
+    lsof -nP -a -iTCP:"$LEGACY_PORT" -sTCP:LISTEN >/dev/null 2>&1 && break
+    sleep 1
+done
+lsof -nP -a -iTCP:"$LEGACY_PORT" -sTCP:LISTEN >/dev/null 2>&1 ||
+    fail "legacy TCP listener fixture did not start"
+
+rs status --name legacy > "$TEMP_ROOT/legacy-status.out"
+grep -q "legacy TCP relay on 127.0.0.1:$LEGACY_PORT" "$TEMP_ROOT/legacy-status.out" ||
+    fail "status did not report the waiting legacy TCP relay"
+rs list > "$TEMP_ROOT/legacy-list.out"
+grep -q '^legacy .*legacy-tcp$' "$TEMP_ROOT/legacy-list.out" ||
+    fail "list did not report the waiting legacy TCP relay"
+
+if rs connect --name legacy > "$TEMP_ROOT/legacy-connect.out" 2>&1; then
+    fail "connect succeeded while a legacy TCP relay was still waiting"
+fi
+grep -q "127.0.0.1:$LEGACY_PORT" "$TEMP_ROOT/legacy-connect.out" ||
+    fail "connect error did not name the legacy TCP listener"
+grep -q "sh /Volumes/Data/recovery-ssh" "$TEMP_ROOT/legacy-connect.out" ||
+    fail "connect error did not include restart instructions"
+grep -q "command=\"'$LEGACY_STATE/relay'\"" "$TEMP_ROOT/authorized_keys" ||
+    fail "connect did not rewrite authorized_keys to the socket relay"
+
+if rs update --name legacy > "$TEMP_ROOT/legacy-update.out" 2>&1; then
+    fail "update succeeded while a legacy TCP relay was still waiting"
+fi
+grep -q "127.0.0.1:$LEGACY_PORT" "$TEMP_ROOT/legacy-update.out" ||
+    fail "update error did not name the legacy TCP listener"
+
+kill "$LEGACY_PID" 2>/dev/null || true
+wait "$LEGACY_PID" 2>/dev/null || true
+LEGACY_PID=
+mkfifo "$TEMP_ROOT/legacy-channel"
+{ printf 'LEGACY_MIGRATED_OK\n'; sleep 5; } > "$TEMP_ROOT/legacy-channel" &
+RELAY_RUN_PID=$!
+sh "$LEGACY_STATE/relay" < "$TEMP_ROOT/legacy-channel" > "$TEMP_ROOT/legacy-relay.out" &
+RELAY_SH_PID=$!
+for _ in 1 2 3 4 5; do
+    [ -S "$LEGACY_STATE/relay.sock" ] && break
+    sleep 1
+done
+rs connect --name legacy > "$TEMP_ROOT/legacy-reconnected.out" 2>&1 &
+CONNECT_PID=$!
+for _ in 1 2 3 4 5 6; do
+    grep -q LEGACY_MIGRATED_OK "$TEMP_ROOT/legacy-reconnected.out" && break
+    sleep 1
+done
+grep -q LEGACY_MIGRATED_OK "$TEMP_ROOT/legacy-reconnected.out" ||
+    fail "controller did not attach after legacy relay restarted on socket"
+kill "$CONNECT_PID" "$RELAY_SH_PID" "$RELAY_RUN_PID" 2>/dev/null || true
+wait "$CONNECT_PID" "$RELAY_SH_PID" "$RELAY_RUN_PID" 2>/dev/null || true
+CONNECT_PID=
+RELAY_RUN_PID=
 
 echo "All relay and bootstrap trust tests passed."
