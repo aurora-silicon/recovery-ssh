@@ -972,6 +972,7 @@ print_profile_row()
     row_name=$1
     row_config=$2
     PROFILE_NAME=$row_name
+    MARKER="recovery-ssh-controller:$row_name"
     TRANSPORT=lan
     USB_INTERFACE=
     CONTROLLER_HOST='?'

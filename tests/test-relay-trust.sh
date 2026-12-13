@@ -13,10 +13,11 @@ RELAY_RUN_PID=
 CONNECT_PID=
 HTTP_PID=
 LEGACY_PID=
+DEFAULT_LEGACY_PID=
 
 cleanup()
 {
-    for pid in $CONNECT_PID $RELAY_RUN_PID $HTTP_PID $LEGACY_PID; do
+    for pid in $CONNECT_PID $RELAY_RUN_PID $HTTP_PID $LEGACY_PID $DEFAULT_LEGACY_PID; do
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
@@ -246,6 +247,77 @@ grep -q "legacy TCP relay on 127.0.0.1:$LEGACY_PORT" "$TEMP_ROOT/legacy-status.o
 rs list > "$TEMP_ROOT/legacy-list.out"
 grep -q '^legacy .*legacy-tcp$' "$TEMP_ROOT/legacy-list.out" ||
     fail "list did not report the waiting legacy TCP relay"
+
+# Regression: list must scope legacy authorized_keys lookup to each row's
+# MARKER, so an active legacy listener on default does not mark an unrelated
+# offline socket-relay profile as legacy-tcp, while a non-default legacy
+# profile whose config omits LISTEN_PORT is still reported as legacy-tcp.
+DEFAULT_LEGACY_PORT=$(python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)
+DEFAULT_STATE="$STATE_BASE/computers/default"
+MODERN_STATE="$STATE_BASE/computers/modern-offline"
+mkdir -p "$DEFAULT_STATE" "$MODERN_STATE"
+cat > "$DEFAULT_STATE/config" <<EOF
+TRANSPORT='lan'
+USB_INTERFACE=''
+LAN_HOST='127.0.0.1'
+USB_HOST=''
+CONTROLLER_HOST='127.0.0.1'
+CONTROLLER_USER='$(id -un)'
+HTTP_PORT='24603'
+TOKEN='defaultlegacytoken'
+EOF
+cat > "$MODERN_STATE/config" <<EOF
+TRANSPORT='lan'
+USB_INTERFACE=''
+LAN_HOST='127.0.0.1'
+USB_HOST=''
+CONTROLLER_HOST='127.0.0.1'
+CONTROLLER_USER='$(id -un)'
+HTTP_PORT='24604'
+TOKEN='modernofflinetoken'
+EOF
+printf 'restrict,command="%s -l 127.0.0.1 %s" %s recovery-ssh-controller:default\n' \
+    "$NC" "$DEFAULT_LEGACY_PORT" "$LEGACY_PUB" >> "$TEMP_ROOT/authorized_keys"
+grep -v '^LISTEN_PORT=' "$LEGACY_STATE/config" > "$TEMP_ROOT/legacy-config.tmp"
+mv "$TEMP_ROOT/legacy-config.tmp" "$LEGACY_STATE/config"
+python3 - "$DEFAULT_LEGACY_PORT" <<'PY' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(1)
+time.sleep(30)
+PY
+DEFAULT_LEGACY_PID=$!
+for _ in 1 2 3 4 5; do
+    lsof -nP -a -iTCP:"$DEFAULT_LEGACY_PORT" -sTCP:LISTEN >/dev/null 2>&1 && break
+    sleep 1
+done
+lsof -nP -a -iTCP:"$DEFAULT_LEGACY_PORT" -sTCP:LISTEN >/dev/null 2>&1 ||
+    fail "default legacy TCP listener fixture did not start"
+
+rs list > "$TEMP_ROOT/list-isolation.out"
+grep -q '^default .*legacy-tcp$' "$TEMP_ROOT/list-isolation.out" ||
+    fail "list did not report default legacy TCP relay"
+grep -q '^legacy .*legacy-tcp$' "$TEMP_ROOT/list-isolation.out" ||
+    fail "list did not report non-default legacy TCP relay without LISTEN_PORT in config"
+grep -q '^modern-offline .*offline$' "$TEMP_ROOT/list-isolation.out" ||
+    fail "list misreported offline socket-relay profile when default has a legacy TCP relay"
+
+kill "$DEFAULT_LEGACY_PID" 2>/dev/null || true
+wait "$DEFAULT_LEGACY_PID" 2>/dev/null || true
+DEFAULT_LEGACY_PID=
+rm -rf "${DEFAULT_STATE:?}" "${MODERN_STATE:?}"
+grep -v 'recovery-ssh-controller:default$' "$TEMP_ROOT/authorized_keys" > "$TEMP_ROOT/authorized_keys.tmp"
+mv "$TEMP_ROOT/authorized_keys.tmp" "$TEMP_ROOT/authorized_keys"
+printf "LISTEN_PORT='%s'\n" "$LEGACY_PORT" >> "$LEGACY_STATE/config"
 
 if rs connect --name legacy > "$TEMP_ROOT/legacy-connect.out" 2>&1; then
     fail "connect succeeded while a legacy TCP relay was still waiting"
